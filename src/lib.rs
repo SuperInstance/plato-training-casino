@@ -28,6 +28,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Smallest value used for the Beta posterior parameters, so that the gamma
+/// sampler always receives a strictly positive shape.
+const BETA_EPSILON: f64 = 1e-9;
+
 /// A bandit arm (training strategy option).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Arm {
@@ -64,18 +68,25 @@ pub struct CasinoResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CasinoConfig {
     pub strategy: Strategy,
-    pub epsilon: f64,         // for epsilon-greedy
-    pub temperature: f64,     // for softmax
-    pub confidence: f64,      // for UCB (sqrt(2))
-    pub alpha: f64,           // Thompson prior alpha (Beta distribution)
-    pub beta: f64,            // Thompson prior beta
-    pub decay_rate: f64,      // reward decay for non-stationary problems
+    pub epsilon: f64,     // for epsilon-greedy
+    pub temperature: f64, // for softmax
+    pub confidence: f64,  // for UCB (sqrt(2))
+    pub alpha: f64,       // Thompson prior alpha (Beta distribution)
+    pub beta: f64,        // Thompson prior beta
+    pub decay_rate: f64,  // reward decay for non-stationary problems
 }
 
 impl Default for CasinoConfig {
     fn default() -> Self {
-        Self { strategy: Strategy::UCB1, epsilon: 0.1, temperature: 1.0,
-               confidence: 2.0_f64.sqrt(), alpha: 1.0, beta: 1.0, decay_rate: 0.995 }
+        Self {
+            strategy: Strategy::UCB1,
+            epsilon: 0.1,
+            temperature: 1.0,
+            confidence: 2.0_f64.sqrt(),
+            alpha: 1.0,
+            beta: 1.0,
+            decay_rate: 0.995,
+        }
     }
 }
 
@@ -92,31 +103,48 @@ pub struct TrainingCasino {
 
 impl TrainingCasino {
     pub fn new(config: CasinoConfig) -> Self {
-        Self { config, arms: HashMap::new(), total_pulls: 0, total_reward: 0.0,
-               history: Vec::new(), rng_state: 42 }
+        Self {
+            config,
+            arms: HashMap::new(),
+            total_pulls: 0,
+            total_reward: 0.0,
+            history: Vec::new(),
+            rng_state: 42,
+        }
     }
 
     /// Add an arm (training strategy).
     pub fn add_arm(&mut self, id: &str, label: &str, parameters: HashMap<String, f64>) {
-        self.arms.insert(id.to_string(), Arm {
-            id: id.to_string(), label: label.to_string(),
-            pulls: 0, rewards: 0.0, mean_reward: 0.0, variance: 0.0, parameters
-        });
+        self.arms.insert(
+            id.to_string(),
+            Arm {
+                id: id.to_string(),
+                label: label.to_string(),
+                pulls: 0,
+                rewards: 0.0,
+                mean_reward: 0.0,
+                variance: 0.0,
+                parameters,
+            },
+        );
     }
 
     /// Select an arm using the configured strategy.
     pub fn select(&mut self) -> Option<String> {
-        if self.arms.is_empty() { return None; }
-        if self.arms.len() == 1 { return self.arms.keys().next().cloned(); }
+        if self.arms.is_empty() {
+            return None;
+        }
+        if self.arms.len() == 1 {
+            return self.arms.keys().next().cloned();
+        }
 
-        let arm_id = match self.config.strategy {
+        match self.config.strategy {
             Strategy::EpsilonGreedy => self.select_epsilon_greedy(),
             Strategy::UCB1 => self.select_ucb1(),
             Strategy::ThompsonSampling => self.select_thompson(),
             Strategy::Softmax => self.select_softmax(),
             Strategy::Hedge => self.select_hedge(),
-        };
-        arm_id
+        }
     }
 
     /// Record a reward for a pulled arm.
@@ -130,11 +158,13 @@ impl TrainingCasino {
             arm.rewards += reward;
             // Update variance (Welford's online algorithm)
             let delta = reward - arm.mean_reward;
-            arm.variance = arm.variance * (1.0 - 1.0 / arm.pulls as f64) + delta * delta / arm.pulls as f64;
+            arm.variance =
+                arm.variance * (1.0 - 1.0 / arm.pulls as f64) + delta * delta / arm.pulls as f64;
             self.total_pulls += 1;
             self.total_reward += reward;
             self.history.push(CasinoResult {
-                arm_id: arm_id.to_string(), reward,
+                arm_id: arm_id.to_string(),
+                reward,
                 cumulative_reward: self.total_reward,
                 total_pulls: self.total_pulls,
                 strategy: format!("{:?}", self.config.strategy),
@@ -164,49 +194,101 @@ impl TrainingCasino {
     }
 
     /// Get the best arm by mean reward.
+    ///
+    /// Ties are broken by arm id (lexicographically smallest wins) so that
+    /// the result does not depend on `HashMap` iteration order.
     pub fn best_arm(&self) -> Option<&Arm> {
-        self.arms.values().max_by(|a, b| a.mean_reward.partial_cmp(&b.mean_reward).unwrap_or(std::cmp::Ordering::Equal))
+        let mut best: Option<&Arm> = None;
+        for id in self.sorted_arm_ids() {
+            let arm = &self.arms[&id];
+            let better = match best {
+                None => true,
+                Some(b) => arm.mean_reward > b.mean_reward,
+            };
+            if better {
+                best = Some(arm);
+            }
+        }
+        best
     }
 
     /// Regret: difference between best possible and actual cumulative reward.
+    ///
+    /// With no arms (or no pulls) there is no regret to report; returning
+    /// `0.0` keeps the value finite instead of producing NaN.
     pub fn regret(&self) -> f64 {
-        let best_mean = self.arms.values().map(|a| a.mean_reward)
+        if self.arms.is_empty() || self.total_pulls == 0 {
+            return 0.0;
+        }
+        let best_mean = self
+            .arms
+            .values()
+            .map(|a| a.mean_reward)
             .fold(f64::NEG_INFINITY, f64::max);
         best_mean * self.total_pulls as f64 - self.total_reward
     }
 
     /// Exploration rate: fraction of pulls spent on non-best arms.
     pub fn exploration_rate(&self) -> f64 {
-        if self.total_pulls == 0 { return 1.0; }
+        if self.total_pulls == 0 {
+            return 1.0;
+        }
         let best_id = self.best_arm().map(|a| a.id.clone());
         if let Some(id) = best_id {
             let best_pulls = self.arms.get(&id).map(|a| a.pulls).unwrap_or(0);
             1.0 - best_pulls as f64 / self.total_pulls as f64
-        } else { 1.0 }
+        } else {
+            1.0
+        }
     }
 
     /// Reset all arm statistics.
     pub fn reset(&mut self) {
         for arm in self.arms.values_mut() {
-            arm.pulls = 0; arm.rewards = 0.0; arm.mean_reward = 0.0; arm.variance = 0.0;
+            arm.pulls = 0;
+            arm.rewards = 0.0;
+            arm.mean_reward = 0.0;
+            arm.variance = 0.0;
         }
-        self.total_pulls = 0; self.total_reward = 0.0; self.history.clear();
+        self.total_pulls = 0;
+        self.total_reward = 0.0;
+        self.history.clear();
     }
 
-    /// Arm statistics.
+    /// Arm statistics, ordered by mean reward (descending).
+    ///
+    /// Ties are broken by arm id so the ordering is reproducible.
     pub fn arm_stats(&self) -> Vec<&Arm> {
         let mut stats: Vec<&Arm> = self.arms.values().collect();
-        stats.sort_by(|a, b| b.mean_reward.partial_cmp(&a.mean_reward).unwrap_or(std::cmp::Ordering::Equal));
+        stats.sort_by(|a, b| {
+            b.mean_reward
+                .partial_cmp(&a.mean_reward)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         stats
+    }
+
+    /// Arm ids in a deterministic (lexicographic) order.
+    ///
+    /// `HashMap` iteration order is randomised per process, so every
+    /// index-based selection goes through this helper. Without it the same
+    /// RNG state would pick different arms on different runs, which breaks
+    /// the reproducibility the LCG is there to provide.
+    fn sorted_arm_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.arms.keys().cloned().collect();
+        ids.sort();
+        ids
     }
 
     // --- Strategy implementations ---
 
     fn select_epsilon_greedy(&mut self) -> Option<String> {
+        let ids = self.sorted_arm_ids();
         if self.next_random() < self.config.epsilon {
-            // Explore: random arm
-            let idx = (self.next_random() * self.arms.len() as f64) as usize;
-            self.arms.keys().nth(idx).cloned()
+            // Explore: uniformly random arm, drawn in deterministic id order.
+            let idx = (self.next_random() * ids.len() as f64) as usize;
+            ids.get(idx.min(ids.len() - 1)).cloned()
         } else {
             // Exploit: best arm
             self.best_arm().map(|a| a.id.clone())
@@ -215,58 +297,115 @@ impl TrainingCasino {
 
     fn select_ucb1(&self) -> Option<String> {
         let log_n = (self.total_pulls as f64 + 1.0).ln();
-        self.arms.values().max_by(|a, b| {
-            let ucb_a = if a.pulls > 0 { a.mean_reward + self.config.confidence * (log_n / a.pulls as f64).sqrt() } else { f64::INFINITY };
-            let ucb_b = if b.pulls > 0 { b.mean_reward + self.config.confidence * (log_n / b.pulls as f64).sqrt() } else { f64::INFINITY };
-            ucb_a.partial_cmp(&ucb_b).unwrap_or(std::cmp::Ordering::Equal)
-        }).map(|a| a.id.clone())
+        let mut best: Option<(String, f64)> = None;
+        for id in self.sorted_arm_ids() {
+            let arm = &self.arms[&id];
+            let ucb = if arm.pulls > 0 {
+                arm.mean_reward + self.config.confidence * (log_n / arm.pulls as f64).sqrt()
+            } else {
+                f64::INFINITY
+            };
+            let better = match &best {
+                None => true,
+                Some((_, b)) => ucb
+                    .partial_cmp(b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .is_gt(),
+            };
+            if better {
+                best = Some((id, ucb));
+            }
+        }
+        best.map(|(id, _)| id)
     }
 
     fn select_thompson(&mut self) -> Option<String> {
-        // Thompson sampling with Beta distribution (simplified)
-        let alpha = self.config.alpha;
-        let beta = self.config.beta;
-        let arm_data: Vec<(String, f64, u64)> = self.arms.values()
-            .map(|a| (a.id.clone(), a.rewards, a.pulls))
-            .collect();
-        arm_data.into_iter()
-            .map(|(id, rewards, pulls)| {
-                let sample = self.beta_sample(alpha + rewards, beta + pulls as f64 - rewards);
-                (id, sample)
-            })
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(id, _)| id)
+        // Thompson sampling with a Beta posterior.
+        //
+        // Rewards are not guaranteed to lie in [0, 1], so the posterior
+        // parameters are clamped to stay strictly positive: a negative Beta
+        // parameter makes the gamma sampler produce NaN.
+        let alpha = self.config.alpha.max(BETA_EPSILON);
+        let beta = self.config.beta.max(BETA_EPSILON);
+        let mut best: Option<(String, f64)> = None;
+        for id in self.sorted_arm_ids() {
+            let arm = &self.arms[&id];
+            let successes = (alpha + arm.rewards).max(BETA_EPSILON);
+            let failures = (beta + arm.pulls as f64 - arm.rewards).max(BETA_EPSILON);
+            let sample = self.beta_sample(successes, failures);
+            let better = match &best {
+                None => true,
+                Some((_, b)) => sample
+                    .partial_cmp(b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .is_gt(),
+            };
+            if better {
+                best = Some((id, sample));
+            }
+        }
+        best.map(|(id, _)| id)
     }
 
     fn select_softmax(&mut self) -> Option<String> {
         let temp = self.config.temperature.max(0.01);
-        let exp_values: Vec<f64> = self.arms.values()
-            .map(|a| (a.mean_reward / temp).exp()).collect();
-        let sum: f64 = exp_values.iter().sum();
-        if sum == 0.0 { return self.arms.keys().next().cloned(); }
-        let probs: Vec<f64> = exp_values.iter().map(|e| e / sum).collect();
-        let mut r = self.rng_state as f64 / u64::MAX as f64;
-        self.rng_state = self.rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        for (i, p) in probs.iter().enumerate() {
-            r -= p;
-            if r <= 0.0 { return self.arms.keys().nth(i).cloned(); }
+        let ids = self.sorted_arm_ids();
+        // Subtracting the largest logit keeps the exponentials finite even
+        // when the rewards are large.
+        let logits: Vec<f64> = ids
+            .iter()
+            .map(|id| self.arms[id].mean_reward / temp)
+            .collect();
+        let max_logit = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !max_logit.is_finite() {
+            return ids.first().cloned();
         }
-        self.arms.keys().last().cloned()
+        let exp_values: Vec<f64> = logits.iter().map(|l| (l - max_logit).exp()).collect();
+        let sum: f64 = exp_values.iter().sum();
+        if sum == 0.0 {
+            return ids.first().cloned();
+        }
+        let mut r = self.next_random();
+        for (i, e) in exp_values.iter().enumerate() {
+            r -= e / sum;
+            if r <= 0.0 {
+                return ids.get(i).cloned();
+            }
+        }
+        ids.last().cloned()
     }
 
     fn select_hedge(&mut self) -> Option<String> {
         // Hedge (multiplicative weights): exponentially weighted average
         let eta = 0.1_f64.ln() / self.total_pulls.max(1) as f64;
-        self.arms.values().max_by(|a, b| {
-            let weight_a = if a.pulls > 0 { (eta * a.mean_reward).exp() } else { 1.0 };
-            let weight_b = if b.pulls > 0 { (eta * b.mean_reward).exp() } else { 1.0 };
-            weight_a.partial_cmp(&weight_b).unwrap_or(std::cmp::Ordering::Equal)
-        }).map(|a| a.id.clone())
+        let mut best: Option<(String, f64)> = None;
+        for id in self.sorted_arm_ids() {
+            let arm = &self.arms[&id];
+            let weight = if arm.pulls > 0 {
+                (eta * arm.mean_reward).exp()
+            } else {
+                1.0
+            };
+            let better = match &best {
+                None => true,
+                Some((_, w)) => weight
+                    .partial_cmp(w)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .is_gt(),
+            };
+            if better {
+                best = Some((id, weight));
+            }
+        }
+        best.map(|(id, _)| id)
     }
 
     /// Simple LCG random number generator (deterministic for reproducibility).
     fn next_random(&mut self) -> f64 {
-        self.rng_state = self.rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.rng_state as f64 / u64::MAX as f64
     }
 
@@ -274,32 +413,57 @@ impl TrainingCasino {
     fn beta_sample(&mut self, alpha: f64, beta: f64) -> f64 {
         let x = self.gamma_sample(alpha);
         let y = self.gamma_sample(beta);
-        if x + y == 0.0 { return 0.5; }
+        if x + y == 0.0 {
+            return 0.5;
+        }
         x / (x + y)
     }
 
     /// Approximate Gamma sample using Marsaglia and Tsang's method.
     fn gamma_sample(&mut self, shape: f64) -> f64 {
+        // A non-finite or non-positive shape has no valid sample; bailing out
+        // here also keeps the rejection loop below from spinning forever.
+        if !shape.is_finite() || shape <= 0.0 {
+            return 0.0;
+        }
         if shape < 1.0 {
-            return self.gamma_sample(shape + 1.0) * self.next_random().powf(1.0 / shape);
+            // Keep the uniform strictly positive: 0 raised to a negative power
+            // would be infinite.
+            let u = self.next_random().max(f64::MIN_POSITIVE);
+            return self.gamma_sample(shape + 1.0) * u.powf(1.0 / shape);
         }
         let d = shape - 1.0 / 3.0;
         let c = 1.0 / (3.0 * d.sqrt());
         loop {
             let x = self.next_random();
             let v = (1.0 + c * x).powi(3);
-            if v <= 0.0 { continue; }
+            if v <= 0.0 {
+                continue;
+            }
             let u = self.next_random();
-            if u < 1.0 - 0.0331 * x * x * x * x { return d * v; }
-            if u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) { return d * v; }
+            if u < 1.0 - 0.0331 * x * x * x * x {
+                return d * v;
+            }
+            if u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
+                return d * v;
+            }
         }
     }
 
     pub fn stats(&self) -> CasinoStats {
-        CasinoStats { arms: self.arms.len(), total_pulls: self.total_pulls,
-                     total_reward: self.total_reward, avg_reward: if self.total_pulls > 0 { self.total_reward / self.total_pulls as f64 } else { 0.0 },
-                     regret: self.regret(), exploration_rate: self.exploration_rate(),
-                     strategy: format!("{:?}", self.config.strategy) }
+        CasinoStats {
+            arms: self.arms.len(),
+            total_pulls: self.total_pulls,
+            total_reward: self.total_reward,
+            avg_reward: if self.total_pulls > 0 {
+                self.total_reward / self.total_pulls as f64
+            } else {
+                0.0
+            },
+            regret: self.regret(),
+            exploration_rate: self.exploration_rate(),
+            strategy: format!("{:?}", self.config.strategy),
+        }
     }
 }
 
@@ -320,7 +484,10 @@ mod tests {
 
     #[test]
     fn test_ucb1_convergence() {
-        let config = CasinoConfig { strategy: Strategy::UCB1, ..Default::default() };
+        let config = CasinoConfig {
+            strategy: Strategy::UCB1,
+            ..Default::default()
+        };
         let mut casino = TrainingCasino::new(config);
         casino.add_arm("bad", "Bad Strategy", HashMap::new());
         casino.add_arm("good", "Good Strategy", HashMap::new());
@@ -332,7 +499,11 @@ mod tests {
 
     #[test]
     fn test_epsilon_greedy() {
-        let config = CasinoConfig { strategy: Strategy::EpsilonGreedy, epsilon: 0.1, ..Default::default() };
+        let config = CasinoConfig {
+            strategy: Strategy::EpsilonGreedy,
+            epsilon: 0.1,
+            ..Default::default()
+        };
         let mut casino = TrainingCasino::new(config);
         casino.add_arm("a", "A", HashMap::new());
         casino.add_arm("b", "B", HashMap::new());
@@ -342,7 +513,10 @@ mod tests {
 
     #[test]
     fn test_regret() {
-        let config = CasinoConfig { strategy: Strategy::UCB1, ..Default::default() };
+        let config = CasinoConfig {
+            strategy: Strategy::UCB1,
+            ..Default::default()
+        };
         let mut casino = TrainingCasino::new(config);
         casino.add_arm("best", "Best", HashMap::new());
         casino.add_arm("worst", "Worst", HashMap::new());
@@ -364,7 +538,10 @@ mod tests {
 
     #[test]
     fn test_thompson_sampling() {
-        let config = CasinoConfig { strategy: Strategy::ThompsonSampling, ..Default::default() };
+        let config = CasinoConfig {
+            strategy: Strategy::ThompsonSampling,
+            ..Default::default()
+        };
         let mut casino = TrainingCasino::new(config);
         casino.add_arm("a", "A", HashMap::new());
         casino.add_arm("b", "B", HashMap::new());
@@ -380,5 +557,274 @@ mod tests {
         casino.update("a", 1.0);
         casino.reset();
         assert_eq!(casino.total_pulls, 0);
+    }
+
+    #[test]
+    fn test_regret_is_finite_without_arms() {
+        // Regression: an empty casino used to report NaN regret, because
+        // (-inf * 0) - 0 is NaN.
+        let casino = TrainingCasino::new(CasinoConfig::default());
+        assert_eq!(casino.regret(), 0.0);
+        assert!(casino.regret().is_finite());
+        let stats = casino.stats();
+        assert!(stats.regret.is_finite());
+        assert_eq!(stats.total_pulls, 0);
+    }
+
+    #[test]
+    fn test_regret_is_finite_before_any_pull() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("a", "A", HashMap::new());
+        assert_eq!(casino.regret(), 0.0);
+        assert!(casino.regret().is_finite());
+    }
+
+    #[test]
+    fn test_selection_is_reproducible_across_instances() {
+        // Regression: arm selection used to depend on `HashMap` iteration
+        // order, which is randomised per instance, so the same RNG state
+        // produced different picks on different runs.
+        let config = CasinoConfig {
+            strategy: Strategy::EpsilonGreedy,
+            epsilon: 0.5,
+            ..Default::default()
+        };
+        let mut a = TrainingCasino::new(config.clone());
+        a.add_arm("x", "X", HashMap::new());
+        a.add_arm("y", "Y", HashMap::new());
+        a.add_arm("z", "Z", HashMap::new());
+
+        let mut b = TrainingCasino::new(config);
+        b.add_arm("z", "Z", HashMap::new());
+        b.add_arm("y", "Y", HashMap::new());
+        b.add_arm("x", "X", HashMap::new());
+
+        let picks_a: Vec<String> = a.run(64, &|_| 0.5).into_iter().map(|r| r.arm_id).collect();
+        let picks_b: Vec<String> = b.run(64, &|_| 0.5).into_iter().map(|r| r.arm_id).collect();
+        assert_eq!(picks_a, picks_b);
+    }
+
+    #[test]
+    fn test_softmax_selection_is_reproducible() {
+        let config = CasinoConfig {
+            strategy: Strategy::Softmax,
+            temperature: 1.0,
+            ..Default::default()
+        };
+        let mut a = TrainingCasino::new(config.clone());
+        a.add_arm("x", "X", HashMap::new());
+        a.add_arm("y", "Y", HashMap::new());
+
+        let mut b = TrainingCasino::new(config);
+        b.add_arm("y", "Y", HashMap::new());
+        b.add_arm("x", "X", HashMap::new());
+
+        let picks_a: Vec<String> = a.run(64, &|_| 0.5).into_iter().map(|r| r.arm_id).collect();
+        let picks_b: Vec<String> = b.run(64, &|_| 0.5).into_iter().map(|r| r.arm_id).collect();
+        assert_eq!(picks_a, picks_b);
+        assert!(picks_a.iter().all(|p| p == "x" || p == "y"));
+    }
+
+    #[test]
+    fn test_softmax_does_not_overflow_on_large_rewards() {
+        let config = CasinoConfig {
+            strategy: Strategy::Softmax,
+            temperature: 0.01,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.update("a", 1000.0);
+        casino.update("b", -1000.0);
+        let pick = casino.select();
+        assert!(pick.is_some());
+        assert!(casino.stats().avg_reward.is_finite());
+    }
+
+    #[test]
+    fn test_negative_reward_keeps_statistics_finite() {
+        // Regression: a negative reward drove the Beta posterior parameters
+        // negative and the gamma sampler produced NaN.
+        let config = CasinoConfig {
+            strategy: Strategy::ThompsonSampling,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.update("a", -5.0);
+        casino.update("b", 0.5);
+        let pick = casino.select();
+        assert!(pick.is_some());
+        for arm in casino.arm_stats() {
+            assert!(arm.mean_reward.is_finite(), "mean_reward was NaN");
+            assert!(arm.variance.is_finite(), "variance was NaN");
+        }
+        assert!(casino.regret().is_finite());
+    }
+
+    #[test]
+    fn test_epsilon_greedy_zero_epsilon_always_exploits() {
+        let config = CasinoConfig {
+            strategy: Strategy::EpsilonGreedy,
+            epsilon: 0.0,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.update("b", 1.0);
+        for _ in 0..50 {
+            assert_eq!(casino.select().as_deref(), Some("b"));
+        }
+    }
+
+    #[test]
+    fn test_epsilon_greedy_full_epsilon_stays_in_range() {
+        let config = CasinoConfig {
+            strategy: Strategy::EpsilonGreedy,
+            epsilon: 1.0,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        for _ in 0..50 {
+            let pick = casino.select();
+            assert!(pick.is_some());
+            assert!(matches!(pick.as_deref(), Some("a") | Some("b")));
+        }
+    }
+
+    #[test]
+    fn test_ucb1_pulls_unpulled_arm_first() {
+        let config = CasinoConfig {
+            strategy: Strategy::UCB1,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        // UCB must explore an arm that has never been pulled.
+        assert_eq!(casino.select().as_deref(), Some("a"));
+        casino.update("a", 1.0);
+        assert_eq!(casino.select().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn test_select_returns_none_without_arms() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        assert!(casino.select().is_none());
+        assert!(casino.step(&|_| 1.0).is_none());
+        assert!(casino.run(5, &|_| 1.0).is_empty());
+        assert_eq!(casino.total_pulls, 0);
+    }
+
+    #[test]
+    fn test_select_with_single_arm_returns_that_arm() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("only", "Only", HashMap::new());
+        assert_eq!(casino.select().as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn test_update_unknown_arm_is_rejected() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("a", "A", HashMap::new());
+        assert!(!casino.update("missing", 1.0));
+        assert_eq!(casino.total_pulls, 0);
+    }
+
+    #[test]
+    fn test_run_records_every_pull() {
+        let config = CasinoConfig {
+            strategy: Strategy::EpsilonGreedy,
+            epsilon: 0.3,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        let results = casino.run(25, &|_| 1.0);
+        assert_eq!(results.len(), 25);
+        assert_eq!(casino.total_pulls, 25);
+        assert_eq!(casino.stats().total_pulls, 25);
+        assert_eq!(results.last().unwrap().total_pulls, 25);
+    }
+
+    #[test]
+    fn test_arm_stats_are_sorted_by_mean_reward() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.update("b", 1.0);
+        casino.update("a", 0.0);
+        let stats = casino.arm_stats();
+        assert_eq!(stats[0].id, "b");
+        assert!(stats[0].mean_reward >= stats[1].mean_reward);
+    }
+
+    #[test]
+    fn test_best_arm_breaks_ties_deterministically() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.add_arm("a", "A", HashMap::new());
+        casino.update("a", 1.0);
+        casino.update("b", 1.0);
+        assert_eq!(casino.best_arm().unwrap().id, "a");
+    }
+
+    #[test]
+    fn test_exploration_rate_is_bounded() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.update("a", 1.0);
+        casino.update("b", 0.0);
+        let rate = casino.exploration_rate();
+        assert!((0.0..=1.0).contains(&rate));
+    }
+
+    #[test]
+    fn test_reset_clears_arm_statistics() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("a", "A", HashMap::new());
+        casino.update("a", 1.0);
+        casino.reset();
+        let arm = &casino.arms["a"];
+        assert_eq!(arm.pulls, 0);
+        assert_eq!(arm.rewards, 0.0);
+        assert_eq!(arm.mean_reward, 0.0);
+        assert_eq!(casino.total_reward, 0.0);
+    }
+
+    #[test]
+    fn test_add_arm_replaces_existing_arm() {
+        let mut casino = TrainingCasino::new(CasinoConfig::default());
+        casino.add_arm("a", "A", HashMap::new());
+        casino.update("a", 1.0);
+        casino.add_arm("a", "A2", HashMap::new());
+        let arm = &casino.arms["a"];
+        assert_eq!(arm.pulls, 0);
+        assert_eq!(arm.label, "A2");
+    }
+
+    #[test]
+    fn test_stats_agree_with_run() {
+        let config = CasinoConfig {
+            strategy: Strategy::UCB1,
+            ..Default::default()
+        };
+        let mut casino = TrainingCasino::new(config);
+        casino.add_arm("a", "A", HashMap::new());
+        casino.add_arm("b", "B", HashMap::new());
+        casino.run(40, &|arm| if arm == "a" { 1.0 } else { 0.0 });
+        let stats = casino.stats();
+        assert_eq!(stats.arms, 2);
+        assert_eq!(stats.total_pulls, 40);
+        assert!((stats.avg_reward - stats.total_reward / 40.0).abs() < 1e-9);
+        assert!(stats.avg_reward.is_finite());
+        assert_eq!(stats.strategy, "UCB1");
     }
 }
