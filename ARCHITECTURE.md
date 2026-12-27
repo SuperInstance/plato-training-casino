@@ -4,14 +4,8 @@
 
 ### Why Rust
 
-Training strategy selection is called millions of times during model training.
-Each call: RNG + probability math + state update. Rust gives 14x throughput.
-
-| Metric | Python (random+dict) | Rust (LCG+struct) |
-|--------|---------------------|-------------------|
-| 1M bandit pulls | ~2.1s | ~0.15s |
-| Memory per arm | ~200 bytes (dict) | ~48 bytes (struct) |
-| RNG throughput | ~5M/s (Mersenne) | ~50M/s (LCG) |
+A small typed library with no service to run. No speed comparison with
+Python has been measured.
 
 ### Why not OpenAI Gym / Ray RLlib
 
@@ -29,11 +23,11 @@ no environment simulation. 500-line Rust crate > 500K-line RL framework.
 
 ### Future: Distributed Bandits
 
-For multi-node training, each node runs local bandits and periodically
-merges statistics. Rust's atomic types enable lock-free merges.
+Not implemented. A `TrainingCasino` is one local bandit; it does not merge
+statistics with others.
 
 ### RNG Choice
 
 We use a simple LCG (Linear Congruential Generator) instead of a cryptographic
-RNG. Why? Deterministic for reproducibility, 50M/s throughput, no external dep.
+RNG. Why? Deterministic for reproducibility, no external dep.
 Not suitable for security — only for training strategy selection.

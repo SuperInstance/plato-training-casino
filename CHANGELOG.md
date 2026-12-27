@@ -7,3 +7,4 @@
 - Thompson sampling used a uniform number where a normal one is needed.
 - Unusable rewards are refused; replacing an arm removes its pulls from the totals; `run` is bounded.
 - The description says it is a bandit and generates no training data.
+- Removed unmeasured speed figures and a description of merging that does not exist from the docs.

@@ -1,29 +1,12 @@
 //! # plato-training-casino
 //!
-//! Training casino: multi-armed bandit strategies, adaptive sampling, and
-//! exploration-exploitation balancing for PLATO model training.
+//! A multi-armed bandit with five selection strategies: epsilon-greedy, UCB1,
+//! Thompson sampling, softmax and EXP3 (under the name Hedge). It picks which
+//! option to try next from the rewards you report. It generates no training
+//! data.
 //!
-//! ## Why Rust
-//!
-//! Training strategy selection is called millions of times during model training.
-//! Each call involves: random number generation, probability math, and state updates.
-//!
-//! | Metric | Python (random+dict) | Rust (rand+struct) |
-//! |--------|---------------------|---------------------|
-//! | 1M bandit pulls | ~2.1s | ~0.15s (14x) |
-//! | Memory per arm | ~200 bytes (dict) | ~48 bytes (struct) |
-//! | RNG throughput | ~5M/s (MT) | ~50M/s (PCG) |
-//!
-//! ## Why not Python
-//!
-//! Python's GIL prevents true parallel bandit simulation. Rust allows lock-free
-//! per-arm state with atomic updates for distributed training coordination.
-//!
-//! ## Why not OpenAI Gym/Ray RLlib
-//!
-//! RLlib is excellent for complex RL (PPO, SAC, DQN). But our use case is simpler:
-//! pure multi-armed bandit with UCB/Thompson/epsilon-greedy. No neural network policy,
-//! no environment simulation. A 500-line Rust crate beats a 500K-line RL framework.
+//! The random numbers come from a small seeded generator, so runs repeat. It is
+//! not suitable for security.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
