@@ -25,7 +25,7 @@ no environment simulation. 500-line Rust crate > 500K-line RL framework.
 2. **UCB1**: Upper Confidence Bound — balances exploration via √(ln(n)/k)
 3. **Thompson Sampling**: Bayesian — sample from posterior Beta(α+reward, β+failure)
 4. **Softmax**: Boltzmann distribution over rewards with temperature
-5. **Hedge**: Multiplicative weights — exponential weighting by cumulative reward
+5. **Hedge**: EXP3, multiplicative weights on importance-weighted rewards
 
 ### Future: Distributed Bandits
 

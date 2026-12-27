@@ -31,6 +31,10 @@ use std::collections::HashMap;
 /// Smallest value used for the Beta posterior parameters, so that the gamma
 /// sampler always receives a strictly positive shape.
 const BETA_EPSILON: f64 = 1e-9;
+/// Largest reward size accepted by [`TrainingCasino::update`].
+pub const MAX_REWARD: f64 = 1e12;
+/// Most pulls one [`TrainingCasino::run`] call makes.
+pub const MAX_RUN: usize = 1_000_000;
 
 /// A bandit arm (training strategy option).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +77,9 @@ pub struct CasinoConfig {
     pub confidence: f64,  // for UCB (sqrt(2))
     pub alpha: f64,       // Thompson prior alpha (Beta distribution)
     pub beta: f64,        // Thompson prior beta
-    pub decay_rate: f64,  // reward decay for non-stationary problems
+    /// Weight kept by an arm\'s older rewards at each new one, in (0, 1].
+    /// 1.0 gives the plain mean; less favours recent rewards.
+    pub decay_rate: f64,
 }
 
 impl Default for CasinoConfig {
@@ -85,7 +91,7 @@ impl Default for CasinoConfig {
             confidence: 2.0_f64.sqrt(),
             alpha: 1.0,
             beta: 1.0,
-            decay_rate: 0.995,
+            decay_rate: 1.0,
         }
     }
 }
@@ -96,7 +102,11 @@ pub struct TrainingCasino {
     arms: HashMap<String, Arm>,
     total_pulls: u64,
     total_reward: f64,
-    history: Vec<CasinoResult>,
+    last: Option<CasinoResult>,
+    /// Discounted reward count behind each arm's mean.
+    weights: HashMap<String, f64>,
+    /// EXP3 gain estimates, used by `Strategy::Hedge`.
+    gains: HashMap<String, f64>,
     /// Pseudo-random state (simple LCG for deterministic testing).
     rng_state: u64,
 }
@@ -108,13 +118,22 @@ impl TrainingCasino {
             arms: HashMap::new(),
             total_pulls: 0,
             total_reward: 0.0,
-            history: Vec::new(),
+            last: None,
+            weights: HashMap::new(),
+            gains: HashMap::new(),
             rng_state: 42,
         }
     }
 
     /// Add an arm (training strategy).
+    /// Adding an existing id replaces that arm and forgets its pulls.
     pub fn add_arm(&mut self, id: &str, label: &str, parameters: HashMap<String, f64>) {
+        if let Some(old) = self.arms.get(id) {
+            self.total_pulls -= old.pulls.min(self.total_pulls);
+            self.total_reward -= old.rewards;
+        }
+        self.weights.remove(id);
+        self.gains.remove(id);
         self.arms.insert(
             id.to_string(),
             Arm {
@@ -148,44 +167,77 @@ impl TrainingCasino {
     }
 
     /// Record a reward for a pulled arm.
+    /// Returns false, recording nothing, for an unknown arm, a reward that is
+    /// not finite or larger than [`MAX_REWARD`] in size, or a reward outside
+    /// 0.0..=1.0 under Thompson sampling or Hedge, which need that range.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn update(&mut self, arm_id: &str, reward: f64) -> bool {
-        let arm = self.arms.get_mut(arm_id);
-        if let Some(arm) = arm {
-            arm.pulls += 1;
-            // Exponential moving average for mean (handles non-stationary)
-            let alpha = self.config.decay_rate;
-            arm.mean_reward = alpha * reward + (1.0 - alpha) * arm.mean_reward;
-            arm.rewards += reward;
-            // Update variance (Welford's online algorithm)
-            let delta = reward - arm.mean_reward;
-            arm.variance =
-                arm.variance * (1.0 - 1.0 / arm.pulls as f64) + delta * delta / arm.pulls as f64;
-            self.total_pulls += 1;
-            self.total_reward += reward;
-            self.history.push(CasinoResult {
-                arm_id: arm_id.to_string(),
-                reward,
-                cumulative_reward: self.total_reward,
-                total_pulls: self.total_pulls,
-                strategy: format!("{:?}", self.config.strategy),
-            });
-            return true;
+        let bounded = matches!(
+            self.config.strategy,
+            Strategy::ThompsonSampling | Strategy::Hedge
+        );
+        if !(reward.abs() <= MAX_REWARD) || (bounded && !(0.0..=1.0).contains(&reward)) {
+            return false;
         }
-        false
+        if !self.arms.contains_key(arm_id) {
+            return false;
+        }
+        if self.config.strategy == Strategy::Hedge {
+            let chance = self
+                .hedge_probabilities()
+                .into_iter()
+                .find(|(id, _)| id == arm_id)
+                .map_or(1.0, |(_, p)| p);
+            *self.gains.entry(arm_id.to_string()).or_insert(0.0) += reward / chance;
+        }
+        let decay = self.config.decay_rate;
+        let decay = if decay > 0.0 && decay <= 1.0 {
+            decay
+        } else {
+            1.0
+        };
+        let weight = self.weights.entry(arm_id.to_string()).or_insert(0.0);
+        let before = *weight * decay;
+        *weight = before + 1.0;
+        let weight = *weight;
+        if let Some(arm) = self.arms.get_mut(arm_id) {
+            arm.pulls += 1;
+            arm.rewards += reward;
+            // West's update of a weighted mean and variance.
+            let delta = reward - arm.mean_reward;
+            arm.mean_reward += delta / weight;
+            arm.variance = (arm.variance * before + delta * (reward - arm.mean_reward)) / weight;
+        }
+
+        self.total_pulls += 1;
+        self.total_reward += reward;
+
+        self.last = Some(CasinoResult {
+            arm_id: arm_id.to_string(),
+            reward,
+            cumulative_reward: self.total_reward,
+            total_pulls: self.total_pulls,
+            strategy: format!("{:?}", self.config.strategy),
+        });
+        true
     }
 
     /// Run one full step: select + update.
+    /// Selects, asks `reward_fn`, records. `None` when there is no arm or the
+    /// reward is refused by [`TrainingCasino::update`].
     pub fn step(&mut self, reward_fn: &dyn Fn(&str) -> f64) -> Option<CasinoResult> {
         let arm_id = self.select()?;
         let reward = reward_fn(&arm_id);
-        self.update(&arm_id, reward);
-        self.history.last().cloned()
+        if !self.update(&arm_id, reward) {
+            return None;
+        }
+        self.last.clone()
     }
 
     /// Run N steps.
     pub fn run(&mut self, n: usize, reward_fn: &dyn Fn(&str) -> f64) -> Vec<CasinoResult> {
         let mut results = Vec::new();
-        for _ in 0..n {
+        for _ in 0..n.min(MAX_RUN) {
             if let Some(r) = self.step(reward_fn) {
                 results.push(r);
             }
@@ -197,13 +249,14 @@ impl TrainingCasino {
     ///
     /// Ties are broken by arm id (lexicographically smallest wins) so that
     /// the result does not depend on `HashMap` iteration order.
+    /// The pulled arm with the highest mean; the first arm if none is pulled.
     pub fn best_arm(&self) -> Option<&Arm> {
         let mut best: Option<&Arm> = None;
         for id in self.sorted_arm_ids() {
             let arm = &self.arms[&id];
             let better = match best {
                 None => true,
-                Some(b) => arm.mean_reward > b.mean_reward,
+                Some(b) => arm.pulls > 0 && (b.pulls == 0 || arm.mean_reward > b.mean_reward),
             };
             if better {
                 best = Some(arm);
@@ -223,6 +276,7 @@ impl TrainingCasino {
         let best_mean = self
             .arms
             .values()
+            .filter(|a| a.pulls > 0)
             .map(|a| a.mean_reward)
             .fold(f64::NEG_INFINITY, f64::max);
         best_mean * self.total_pulls as f64 - self.total_reward
@@ -252,7 +306,9 @@ impl TrainingCasino {
         }
         self.total_pulls = 0;
         self.total_reward = 0.0;
-        self.history.clear();
+        self.last = None;
+        self.weights.clear();
+        self.gains.clear();
     }
 
     /// Arm statistics, ordered by mean reward (descending).
@@ -375,29 +431,39 @@ impl TrainingCasino {
         ids.last().cloned()
     }
 
+    /// EXP3 (Auer et al. 2002): exponential weights on importance-weighted
+    /// gains, mixed with a shrinking amount of uniform exploration.
+    fn hedge_probabilities(&self) -> Vec<(String, f64)> {
+        let ids = self.sorted_arm_ids();
+        let k = ids.len() as f64;
+        let t = self.total_pulls as f64 + 1.0;
+        let mix = (k * k.ln() / ((std::f64::consts::E - 1.0) * t))
+            .sqrt()
+            .min(1.0);
+        let eta = mix / k;
+        let gain = |id: &String| self.gains.get(id).copied().unwrap_or(0.0);
+        let top = ids.iter().map(gain).fold(0.0, f64::max);
+        let weights: Vec<f64> = ids
+            .iter()
+            .map(|id| (eta * (gain(id) - top)).exp())
+            .collect();
+        let sum: f64 = weights.iter().sum();
+        ids.into_iter()
+            .zip(weights)
+            .map(|(id, w)| (id, (1.0 - mix) * w / sum + mix / k))
+            .collect()
+    }
+
     fn select_hedge(&mut self) -> Option<String> {
-        // Hedge (multiplicative weights): exponentially weighted average
-        let eta = 0.1_f64.ln() / self.total_pulls.max(1) as f64;
-        let mut best: Option<(String, f64)> = None;
-        for id in self.sorted_arm_ids() {
-            let arm = &self.arms[&id];
-            let weight = if arm.pulls > 0 {
-                (eta * arm.mean_reward).exp()
-            } else {
-                1.0
-            };
-            let better = match &best {
-                None => true,
-                Some((_, w)) => weight
-                    .partial_cmp(w)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .is_gt(),
-            };
-            if better {
-                best = Some((id, weight));
+        let chances = self.hedge_probabilities();
+        let mut r = self.next_random();
+        for (id, p) in &chances {
+            r -= p;
+            if r < 0.0 {
+                return Some(id.clone());
             }
         }
-        best.map(|(id, _)| id)
+        chances.last().map(|(id, _)| id.clone())
     }
 
     /// Simple LCG random number generator (deterministic for reproducibility).
@@ -406,7 +472,8 @@ impl TrainingCasino {
             .rng_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        self.rng_state as f64 / u64::MAX as f64
+        // The top 53 bits, in [0, 1).
+        (self.rng_state >> 11) as f64 / (1u64 << 53) as f64
     }
 
     /// Approximate Beta distribution sample using the sum of uniforms method.
@@ -435,7 +502,9 @@ impl TrainingCasino {
         let d = shape - 1.0 / 3.0;
         let c = 1.0 / (3.0 * d.sqrt());
         loop {
-            let x = self.next_random();
+            // Marsaglia and Tsang need a standard normal (Box-Muller).
+            let radius = (-2.0 * (1.0 - self.next_random()).ln()).sqrt();
+            let x = radius * (std::f64::consts::TAU * self.next_random()).cos();
             let v = (1.0 + c * x).powi(3);
             if v <= 0.0 {
                 continue;
