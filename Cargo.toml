@@ -1,8 +1,10 @@
 [package]
 name = "plato-training-casino"
-version = "0.1.0"
+version = "0.2.0"
+repository = "https://github.com/SuperInstance/plato-training-casino"
+exclude = ["dist/", "pyproject.toml", "src/plato_training_casino/", "tests/*.py"]
 edition = "2021"
-description = "Training casino — multi-armed bandit, adaptive sampling, exploration-exploitation strategies"
+description = "Multi-armed bandit with five selection strategies; it generates no training data"
 license = "MIT"
 
 [dependencies]
